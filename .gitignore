@@ -1,0 +1,8 @@
+dataset/
+debug_eyes/
+plots/
+__pycache__/
+*.pt
+*.pth
+*.h5
+*.onnx
