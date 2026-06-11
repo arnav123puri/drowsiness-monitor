@@ -1,11 +1,38 @@
 """
 detect.py
-Real-Time Drowsiness Detection System
-Primary: Haar Cascade Face + Eye Detection + CNN Classification
-Optional: MediaPipe Face Mesh (if available)
+Real-Time Drowsiness Detection using MediaPipe EAR + CNN
+
+Features:
+- MediaPipe Face Mesh for facial landmark detection (468 points)
+- EAR (Eye Aspect Ratio) calculation for drowsiness detection
+- Haar Cascade fallback if MediaPipe fails
+- CNN-based eye state classification (Open vs Closed)
+- Weighted EAR + CNN fusion for drowsiness decision
+- Audio alarm on drowsiness detection (with proper stop support)
+
+EAR Formula (Soukupova & Cech, 2016):
+    EAR = (||P2-P6|| + ||P3-P5||) / (2 * ||P1-P4||)
+
+MediaPipe Eye Landmarks:
+    Left Eye:  [362, 385, 387, 263, 373, 380]
+    Right Eye: [33, 160, 158, 133, 153, 144]
+
+Fixes applied vs original:
+  [1] EAR threshold moved to self.ear_threshold (no more global mutation in method)
+  [2] Alarm thread properly stopped via threading.Event + pygame.stop()
+  [3] FPS div-by-zero guard on first frame
+  [4] Silent bare `except` replaced with logged warnings throughout
+  [5] total_eyes counter moved after ROI validity check
+  [6] No-face case handled separately from eyes-open case
+  [7] Alarm thread leak fixed: single daemon thread with Event-based loop
+  [8] Weighted EAR+CNN fusion (60% EAR / 40% CNN) replaces brittle threshold logic
+  [9] Removed unused imports: math, sys
+  [10] All display strings use f-strings
+  [11] setup_mediapipe() moved out of module-level side-effect into lazy init
+  [12] Dead code removed (redundant `not results` MediaPipe check)
 """
+
 import os
-import sys
 import time
 import argparse
 import threading
@@ -18,499 +45,592 @@ from collections import deque
 from model import get_model
 from dataset import preprocess_eye_frame
 
-# ==================== CONFIGURATION ====================
-DEFAULT_CONFIG = {
-    'model_path': 'models/eye_cnn_best.pth',
-    'alarm_path': 'alarm.wav',
-    'confidence_threshold': 0.7,
-    'closed_frames_threshold': 30,
-    'camera_index': 0,
-    'resolution': (640, 480),
-    'fps': 30,
-    'use_mediapipe': True,
-    'use_cnn': True,
-}
+# ==================== SETTINGS ====================
+MODEL_PATH = 'models/eye_cnn_best.pth'
+ALARM_PATH = 'alarm.wav'
 
-# Try to import MediaPipe (optional)
-MP_AVAILABLE = False
-mp_face_mesh = None
-mp_drawing = None
-mp_drawing_styles = None
+DEFAULT_EAR_THRESHOLD = 0.25       # Below this = closed eyes (calibrate per person)
+CONFIDENCE_THRESHOLD = 0.70        # CNN min confidence to trust prediction
+CLOSED_FRAMES_THRESHOLD = 30       # Consecutive drowsy frames before alarm
+EAR_WEIGHT = 0.60                  # Weight of EAR signal in fusion (rest goes to CNN)
 
-if DEFAULT_CONFIG['use_mediapipe']:
+CAMERA_INDEX = 0
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 480
+
+# Colors (BGR)
+COLOR_SAFE    = (0, 255, 0)        # Green
+COLOR_WARNING = (0, 255, 255)      # Yellow
+COLOR_DANGER  = (0, 0, 255)        # Red
+COLOR_INFO    = (255, 255, 255)    # White
+COLOR_EAR     = (0, 255, 255)      # Cyan
+
+# MediaPipe Eye Landmark Indices (468-point face mesh)
+LEFT_EYE_INDICES  = [362, 385, 387, 263, 373, 380]
+RIGHT_EYE_INDICES = [33,  160, 158, 133, 153, 144]
+
+
+# ==================== MEDIAPIPE LAZY INIT ====================
+def _try_load_mediapipe():
+    """
+    Attempt to load MediaPipe Face Mesh via multiple import strategies.
+    Returns (mp_face_mesh, mp_drawing) or (None, None) on failure.
+    Isolated function — no module-level side effects.
+    """
+    # Strategy 1: Standard import (mediapipe 0.8.x – 0.10.x)
     try:
         import mediapipe as mp
+        print("[INFO] MediaPipe loaded (standard API)")
+        return mp.solutions.face_mesh, mp.solutions.drawing_utils
+    except (AttributeError, ImportError) as e:
+        print(f"[WARNING] Standard MediaPipe import failed: {e}")
+
+    # Strategy 2: Direct solutions import
+    try:
+        from mediapipe.python.solutions import face_mesh as fm
+        from mediapipe.python.solutions import drawing_utils as du
+        print("[INFO] MediaPipe loaded (python.solutions API)")
+        return fm, du
+    except Exception as e:
+        print(f"[WARNING] Direct solutions import failed: {e}")
+
+    print("[WARNING] MediaPipe Face Mesh not available. Install with:")
+    print("    python -m pip install mediapipe==0.10.11")
+    print("[INFO] Falling back to Haar Cascade + CNN mode")
+    return None, None
+
+
+# ==================== ALARM MANAGER ====================
+class AlarmManager:
+    """
+    Manages alarm playback in a single daemon thread.
+    Uses threading.Event for clean stop signalling — no thread leaks.
+    """
+
+    def __init__(self, alarm_path: str):
+        self.alarm_path = alarm_path
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def active(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self):
+        with self._lock:
+            if self.active:
+                return  # Already playing — do not spawn a second thread
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._play_loop, daemon=True)
+            self._thread.start()
+            print("[ALARM] DROWSINESS DETECTED! WAKE UP!")
+
+    def stop(self):
+        with self._lock:
+            if not self.active:
+                return
+            self._stop_event.set()
+            self._stop_platform_sound()
+
+    def _stop_platform_sound(self):
+        """Best-effort stop of whatever sound backend is playing."""
         try:
-            mp_face_mesh = mp.solutions.face_mesh
-            mp_drawing = mp.solutions.drawing_utils
-            mp_drawing_styles = mp.solutions.drawing_styles
-            MP_AVAILABLE = True
-            print("[INFO] MediaPipe loaded (legacy API)")
-        except AttributeError:
-            try:
-                from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
-                from mediapipe.tasks.python.core import BaseOptions
-                MP_AVAILABLE = True
-                print("[INFO] MediaPipe loaded (task API)")
-            except ImportError:
-                print("[WARNING] MediaPipe task API not available")
-    except ImportError:
-        print("[WARNING] MediaPipe not installed")
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
+        try:
+            import winsound
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
 
-if not MP_AVAILABLE:
-    print("[INFO] Running in Haar Cascade mode (no MediaPipe)")
+    def _play_loop(self):
+        """Blocking audio loop; exits when _stop_event is set."""
+        if not os.path.exists(self.alarm_path):
+            # Fallback: terminal bell until stopped
+            while not self._stop_event.is_set():
+                print("\a", end="", flush=True)
+                self._stop_event.wait(timeout=1.0)
+            return
+
+        if platform.system() == 'Windows':
+            self._play_windows()
+        else:
+            self._play_pygame()
+
+    def _play_windows(self):
+        try:
+            import winsound
+            while not self._stop_event.is_set():
+                winsound.PlaySound(self.alarm_path, winsound.SND_FILENAME)
+        except Exception as e:
+            print(f"[WARNING] Windows alarm failed: {e}")
+
+    def _play_pygame(self):
+        try:
+            import pygame
+            pygame.mixer.init()
+            pygame.mixer.music.load(self.alarm_path)
+            pygame.mixer.music.play(-1)      # Loop indefinitely
+            self._stop_event.wait()          # Block until stop() called
+            pygame.mixer.music.stop()
+        except Exception as e:
+            print(f"[WARNING] Pygame alarm failed: {e}")
+            # Fallback to bell
+            while not self._stop_event.is_set():
+                print("\a", end="", flush=True)
+                self._stop_event.wait(timeout=1.0)
 
 
+# ==================== MAIN DETECTOR ====================
 class DrowsinessDetector:
-    def __init__(self, config=None):
-        self.config = config or DEFAULT_CONFIG
+    def __init__(
+        self,
+        model_path: str = MODEL_PATH,
+        use_cnn: bool = True,
+        use_ear: bool = True,
+        ear_threshold: float = DEFAULT_EAR_THRESHOLD,
+    ):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.use_ear = use_ear
 
-        # Initialize Face Cascade (detect face first)
-        face_cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-        self.face_cascade = None
-        if os.path.exists(face_cascade_path):
-            self.face_cascade = cv2.CascadeClassifier(face_cascade_path)
-            if self.face_cascade.empty():
-                print("[ERROR] Face cascade failed to load!")
-                self.face_cascade = None
-            else:
-                print("[INFO] Face Cascade loaded: " + face_cascade_path)
-        else:
-            print("[ERROR] Face cascade not found at: " + face_cascade_path)
+        # [FIX 1] EAR threshold as instance attribute — no global mutation needed
+        self.ear_threshold = ear_threshold
 
-        # Initialize Eye Cascade (search within face ROI only)
-        eye_cascade_path = cv2.data.haarcascades + 'haarcascade_eye.xml'
-        self.eye_cascade = None
-        if os.path.exists(eye_cascade_path):
-            self.eye_cascade = cv2.CascadeClassifier(eye_cascade_path)
-            if self.eye_cascade.empty():
-                print("[ERROR] Eye cascade failed to load!")
-                self.eye_cascade = None
-            else:
-                print("[INFO] Eye Cascade loaded: " + eye_cascade_path)
-        else:
-            print("[ERROR] Eye cascade not found at: " + eye_cascade_path)
-
-        # Initialize MediaPipe (optional enhancement)
+        # -------- MediaPipe Face Mesh --------
         self.face_mesh = None
-        if MP_AVAILABLE and mp_face_mesh:
-            try:
-                self.face_mesh = mp_face_mesh.FaceMesh(
-                    max_num_faces=1,
-                    refine_landmarks=True,
-                    min_detection_confidence=0.5,
-                    min_tracking_confidence=0.5
-                )
-                print("[INFO] MediaPipe Face Mesh initialized")
-            except Exception as e:
-                print("[WARNING] Could not init MediaPipe Face Mesh: " + str(e))
+        if use_ear:
+            mp_face_mesh, _ = _try_load_mediapipe()
+            if mp_face_mesh:
+                try:
+                    self.face_mesh = mp_face_mesh.FaceMesh(
+                        max_num_faces=1,
+                        refine_landmarks=True,
+                        min_detection_confidence=0.5,
+                        min_tracking_confidence=0.5,
+                    )
+                    print("[INFO] MediaPipe Face Mesh initialized")
+                except Exception as e:
+                    print(f"[WARNING] MediaPipe Face Mesh init failed: {e}")
+                    self.face_mesh = None
 
-        # Load CNN model
+        # -------- Haar Cascade (fallback) --------
+        cascade_path = cv2.data.haarcascades + 'haarcascade_eye.xml'
+        self.eye_cascade = cv2.CascadeClassifier(cascade_path)
+        if self.eye_cascade.empty():
+            print("[ERROR] Haar cascade failed to load — eye detection will be limited")
+            self.eye_cascade = None
+        else:
+            print("[INFO] Haar Cascade loaded (fallback)")
+
+        # -------- CNN Model --------
         self.model = None
         self.class_names = ['closed', 'open']
-        if self.config['use_cnn'] and os.path.exists(self.config['model_path']):
+        if use_cnn and os.path.exists(model_path):
             try:
-                self.model = get_model(num_classes=2, pretrained_path=self.config['model_path'], device=self.device)
+                self.model = get_model(
+                    num_classes=2, pretrained_path=model_path, device=self.device
+                )
                 self.model.eval()
-                print("[INFO] CNN model loaded from " + self.config['model_path'])
+                print(f"[INFO] CNN model loaded from {model_path}")
             except Exception as e:
-                print("[WARNING] Could not load CNN model: " + str(e))
+                print(f"[WARNING] Could not load CNN model: {e}")
         else:
-            print("[INFO] CNN not loaded. Using heuristic mode only.")
+            if use_cnn:
+                print(f"[WARNING] CNN model not found at {model_path}")
+            print("[INFO] CNN not loaded")
 
-        # State tracking
+        # -------- State --------
         self.closed_frames = 0
-        self.alarm_active = False
-        self.fps_history = deque(maxlen=30)
-        self.last_time = time.time()
+        self.alarm = AlarmManager(ALARM_PATH)
 
-        # Colors (BGR)
-        self.COLOR_SAFE    = (0, 255, 0)
-        self.COLOR_WARNING = (0, 255, 255)
-        self.COLOR_DANGER  = (0, 0, 255)
-        self.COLOR_INFO    = (255, 255, 255)
-        self.COLOR_FACE    = (255, 200, 0)
+        # [FIX 3] FPS tracking — last_time starts as None to avoid first-frame spike
+        self.fps_history: deque[float] = deque(maxlen=30)
+        self.last_time: float | None = None
 
-    # ------------------------------------------------------------------
-    # HAAR DETECTION  (face first -> top-half ROI -> eyes)
-    # ------------------------------------------------------------------
-    def detect_face_haar(self, gray):
-        """Return the largest detected face as (fx, fy, fw, fh), or None."""
-        if self.face_cascade is None:
+        # EAR smoothing buffer
+        self.ear_history: deque[float] = deque(maxlen=5)
+
+    # ==================== EAR ====================
+    def calculate_ear(self, landmarks, eye_indices: list[int], frame_shape) -> float | None:
+        """
+        Calculate Eye Aspect Ratio from 6 MediaPipe landmark indices.
+        EAR = (||P2-P6|| + ||P3-P5||) / (2 * ||P1-P4||)
+        """
+        h, w = frame_shape[:2]
+        points = []
+        for idx in eye_indices:
+            lm = landmarks.landmark[idx]
+            points.append((int(lm.x * w), int(lm.y * h)))
+
+        if len(points) != 6:
             return None
-        try:
-            faces = self.face_cascade.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80)
-            )
-            if len(faces) == 0:
-                return None
-            # Pick largest face
-            faces = sorted(faces, key=lambda f: f[2] * f[3], reverse=True)
-            return faces[0]
-        except Exception as e:
-            print("[ERROR] Face detection failed: " + str(e))
+
+        P1, P2, P3, P4, P5, P6 = [np.array(p) for p in points]
+        vertical_1  = np.linalg.norm(P2 - P6)
+        vertical_2  = np.linalg.norm(P3 - P5)
+        horizontal  = np.linalg.norm(P1 - P4)
+
+        if horizontal == 0:
             return None
+
+        return (vertical_1 + vertical_2) / (2.0 * horizontal)
+
+    def get_eye_roi(self, landmarks, eye_indices: list[int], frame_shape, margin: int = 15):
+        """Extract eye bounding box (x, y, w, h) from MediaPipe landmarks."""
+        h, w = frame_shape[:2]
+        points = [(int(landmarks.landmark[i].x * w), int(landmarks.landmark[i].y * h))
+                  for i in eye_indices]
+        if not points:
+            return None
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        x1 = max(0, min(xs) - margin)
+        y1 = max(0, min(ys) - margin)
+        x2 = min(w, max(xs) + margin)
+        y2 = min(h, max(ys) + margin)
+        return (x1, y1, x2 - x1, y2 - y1) if x2 > x1 and y2 > y1 else None
+
+    # ==================== DETECTION ====================
+    def detect_eyes_mediapipe(self, frame):
+        """
+        Run MediaPipe Face Mesh and return:
+          left_ear, right_ear, eye_rois
+        where eye_rois = list of (name, (x,y,w,h), ear)
+        Returns (None, None, []) on failure.
+        """
+        if self.face_mesh is None:
+            return None, None, []
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.face_mesh.process(rgb)
+
+        # [FIX 12] MediaPipe always returns a result object; check only multi_face_landmarks
+        if not results.multi_face_landmarks:
+            return None, None, []
+
+        landmarks = results.multi_face_landmarks[0]
+        left_ear  = self.calculate_ear(landmarks, LEFT_EYE_INDICES,  frame.shape)
+        right_ear = self.calculate_ear(landmarks, RIGHT_EYE_INDICES, frame.shape)
+
+        eye_rois = []
+        for name, indices, ear in [
+            ('Left',  LEFT_EYE_INDICES,  left_ear),
+            ('Right', RIGHT_EYE_INDICES, right_ear),
+        ]:
+            roi = self.get_eye_roi(landmarks, indices, frame.shape)
+            if roi:
+                eye_rois.append((name, roi, ear))
+
+        return left_ear, right_ear, eye_rois
 
     def detect_eyes_haar(self, frame):
-        """
-        Detect face first, then detect eyes only within the
-        top half of the face ROI to avoid nose/mouth false positives.
-        Returns (list of eye rects in full-frame coords, face_rect or None).
-        """
-        if self.eye_cascade is None or self.face_cascade is None:
-            return [], None
-
+        """Detect eyes with Haar Cascade. Returns list of (x,y,w,h)."""
+        if self.eye_cascade is None:
+            return []
         try:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-            # Step 1: find face
-            face = self.detect_face_haar(gray)
-            if face is None:
-                return [], None
-
-            fx, fy, fw, fh = face
-
-            # Step 2: crop to TOP HALF of face (eyes live here)
-            face_roi_gray = gray[fy: fy + fh // 2, fx: fx + fw]
-
-            # Step 3: find eyes inside that ROI
-            eyes_raw = self.eye_cascade.detectMultiScale(
-                face_roi_gray, scaleFactor=1.1, minNeighbors=5, minSize=(25, 25)
+            eyes = self.eye_cascade.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
             )
-
-            # Step 4: convert back to full-frame coords
-            adjusted_eyes = []
-            for (ex, ey, ew, eh) in eyes_raw:
-                adjusted_eyes.append((fx + ex, fy + ey, ew, eh))
-
-            return adjusted_eyes, face
-
+            return eyes if len(eyes) > 0 else []
         except Exception as e:
-            print("[ERROR] Haar detection failed: " + str(e))
-            return [], None
-
-    # ------------------------------------------------------------------
-    # MEDIAPIPE DETECTION
-    # ------------------------------------------------------------------
-    def detect_eyes_mediapipe(self, frame):
-        """Detect eyes using MediaPipe (if available). Returns eye ROIs."""
-        if self.face_mesh is None:
-            return []
-        try:
-            h, w = frame.shape[:2]
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = self.face_mesh.process(rgb)
-
-            eye_rois = []
-            if results and results.multi_face_landmarks:
-                landmarks = results.multi_face_landmarks[0]
-                LEFT_EYE_INDICES  = [362, 385, 387, 263, 373, 380]
-                RIGHT_EYE_INDICES = [33,  160, 158, 133, 153, 144]
-
-                for eye_indices in [LEFT_EYE_INDICES, RIGHT_EYE_INDICES]:
-                    points = []
-                    for idx in eye_indices:
-                        lm = landmarks.landmark[idx]
-                        points.append((int(lm.x * w), int(lm.y * h)))
-
-                    if points:
-                        xs = [p[0] for p in points]
-                        ys = [p[1] for p in points]
-                        margin = 15
-                        x1 = max(0, min(xs) - margin)
-                        y1 = max(0, min(ys) - margin)
-                        x2 = min(w, max(xs) + margin)
-                        y2 = min(h, max(ys) + margin)
-                        if x2 > x1 and y2 > y1:
-                            eye_rois.append((x1, y1, x2 - x1, y2 - y1))
-            return eye_rois
-        except Exception as e:
-            print("[ERROR] MediaPipe detection failed: " + str(e))
+            print(f"[WARNING] Haar detection failed: {e}")
             return []
 
-    # ------------------------------------------------------------------
-    # CNN CLASSIFICATION
-    # ------------------------------------------------------------------
-    def classify_eye(self, eye_frame):
-        """Classify eye state using CNN."""
+    def classify_eye(self, eye_frame) -> tuple[str | None, float]:
+        """Run CNN classifier on an eye ROI. Returns (label, confidence)."""
         if self.model is None:
             return None, 0.0
         try:
             tensor = preprocess_eye_frame(eye_frame).to(self.device)
             with torch.no_grad():
                 outputs = self.model(tensor)
-                probabilities = torch.softmax(outputs, dim=1)
-                confidence, predicted = probabilities.max(1)
-            label = self.class_names[predicted.item()]
-            conf  = confidence.item()
-            return label, conf
+                probs   = torch.softmax(outputs, dim=1)
+                conf, pred = probs.max(1)
+            return self.class_names[pred.item()], conf.item()
         except Exception as e:
+            print(f"[WARNING] CNN classify failed: {e}")
             return None, 0.0
 
-    # ------------------------------------------------------------------
-    # ALARM
-    # ------------------------------------------------------------------
-    def play_alarm(self):
-        """Play alarm sound."""
-        try:
-            if os.path.exists(self.config['alarm_path']):
-                if platform.system() == 'Windows':
-                    try:
-                        import winsound
-                        winsound.PlaySound(
-                            self.config['alarm_path'],
-                            winsound.SND_FILENAME | winsound.SND_LOOP | winsound.SND_ASYNC
-                        )
-                    except Exception as e:
-                        print("[ALARM ERROR] winsound failed: " + str(e))
-                        print("\a", end="", flush=True)
-                else:
-                    try:
-                        import pygame
-                        pygame.mixer.init()
-                        pygame.mixer.music.load(self.config['alarm_path'])
-                        pygame.mixer.music.play(-1)
-                    except Exception as e:
-                        print("[ALARM ERROR] pygame failed: " + str(e))
-                        print("\a", end="", flush=True)
-            else:
-                print("[ALARM ERROR] alarm.wav not found at: " + self.config['alarm_path'])
-                print("\a", end="", flush=True)
-        except Exception as e:
-            print("[ALARM ERROR] " + str(e))
-            print("\a", end="", flush=True)
+    # ==================== FUSION ====================
+    def _drowsy_score(
+        self,
+        smoothed_ear: float | None,
+        eyes_closed_cnn: int,
+        eyes_open_cnn: int,
+    ) -> float:
+        """
+        [FIX 8] Weighted fusion of EAR and CNN signals.
+        Returns a drowsiness score in [0, 1].
+        EAR contributes EAR_WEIGHT, CNN contributes (1 - EAR_WEIGHT).
+        """
+        ear_score = 0.0
+        cnn_score = 0.0
 
-    def start_alarm(self):
-        if not self.alarm_active:
-            self.alarm_active = True
-            thread = threading.Thread(target=self.play_alarm, daemon=True)
-            thread.start()
-            print("[ALARM] DROWSINESS DETECTED! WAKE UP!")
+        if smoothed_ear is not None:
+            # Linearly map EAR to [0,1]: lower EAR → higher drowsiness
+            # Fully open ≈ 0.35+, fully closed ≈ 0.15
+            ear_score = max(0.0, min(1.0, (self.ear_threshold - smoothed_ear) / self.ear_threshold))
 
-    def stop_alarm(self):
-        if self.alarm_active:
-            self.alarm_active = False
-            if platform.system() == 'Windows':
-                try:
-                    import winsound
-                    winsound.PlaySound(None, winsound.SND_PURGE)
-                except:
-                    pass
-            else:
-                try:
-                    import pygame
-                    pygame.mixer.music.stop()
-                except:
-                    pass
+        total_cnn = eyes_closed_cnn + eyes_open_cnn
+        if total_cnn > 0:
+            cnn_score = eyes_closed_cnn / total_cnn
 
-    # ------------------------------------------------------------------
-    # FRAME PROCESSING
-    # ------------------------------------------------------------------
-    def process_frame(self, frame):
-        """Process a single frame for drowsiness detection."""
-        h, w = frame.shape[:2]
-        display_frame = frame.copy()
-
-        # FPS
-        current_time = time.time()
-        fps = 1.0 / (current_time - self.last_time) if self.last_time else 0
-        self.fps_history.append(fps)
-        self.last_time = current_time
-        avg_fps = np.mean(self.fps_history) if self.fps_history else 0
-
-        # ── Detect eyes ──────────────────────────────────────────────
-        eyes      = []
-        face_rect = None
-
-        if MP_AVAILABLE and self.face_mesh:
-            # MediaPipe path (handles face+eye internally)
-            mp_eyes = self.detect_eyes_mediapipe(frame)
-            if len(mp_eyes) >= 2:
-                eyes = mp_eyes
-            # Fall through to Haar if MediaPipe found < 2 eyes
-            if len(eyes) < 2:
-                eyes, face_rect = self.detect_eyes_haar(frame)
+        if smoothed_ear is not None:
+            return EAR_WEIGHT * ear_score + (1 - EAR_WEIGHT) * cnn_score
         else:
-            # Haar path: face -> top-half -> eyes
-            eyes, face_rect = self.detect_eyes_haar(frame)
+            # No EAR available — rely entirely on CNN
+            return cnn_score
 
-        # ── Draw face bounding box ───────────────────────────────────
-        if face_rect is not None:
-            fx, fy, fw, fh = face_rect
-            cv2.rectangle(display_frame, (fx, fy), (fx + fw, fy + fh),
-                          self.COLOR_FACE, 2)
-            cv2.putText(display_frame, "Face", (fx, fy - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.COLOR_FACE, 2)
+    # ==================== FRAME PROCESSING ====================
+    def process_frame(self, frame) -> np.ndarray:
+        h, w = frame.shape[:2]
+        display = frame.copy()
 
-        # ── Classify each eye ────────────────────────────────────────
-        eyes_closed = 0
-        eyes_open   = 0
-        total_eyes  = 0
+        # [FIX 3] Safe FPS — skip first frame to avoid near-zero delta spike
+        current_time = time.time()
+        if self.last_time is not None:
+            delta = current_time - self.last_time
+            if delta > 0:
+                self.fps_history.append(1.0 / delta)
+        self.last_time = current_time
+        avg_fps = float(np.mean(self.fps_history)) if self.fps_history else 0.0
 
-        for (ex, ey, ew, eh) in eyes[:2]:
-            total_eyes += 1
-            ex = max(0, ex);  ey = max(0, ey)
-            ew = min(w - ex, ew);  eh = min(h - ey, eh)
+        # ---- State accumulators ----
+        left_ear      = None
+        right_ear     = None
+        smoothed_ear  = None
+        eyes_closed_cnn = 0
+        eyes_open_cnn   = 0
+        total_eyes    = 0
+        face_detected = False
 
-            if ew < 10 or eh < 10:
-                continue
+        # ======== PRIMARY: MediaPipe ========
+        if self.use_ear and self.face_mesh:
+            left_ear, right_ear, mp_eyes = self.detect_eyes_mediapipe(frame)
 
-            eye_roi = frame[ey:ey + eh, ex:ex + ew]
-            label, conf = self.classify_eye(eye_roi)
+            if left_ear is not None and right_ear is not None:
+                face_detected = True
+                avg_ear = (left_ear + right_ear) / 2.0
+                self.ear_history.append(avg_ear)
+                smoothed_ear = float(np.mean(self.ear_history))
 
-            if label is not None and conf > self.config['confidence_threshold']:
-                if label == 'closed':
-                    eyes_closed += 1
-                    color = self.COLOR_DANGER
+                cv2.putText(
+                    display, f"EAR: {smoothed_ear:.3f}", (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, COLOR_EAR, 2,
+                )
+
+                for name, (ex, ey, ew, eh), ear in mp_eyes:
+                    # [FIX 5] Validate ROI before counting
+                    if ew < 10 or eh < 10:
+                        continue
+                    total_eyes += 1
+
+                    eye_roi = frame[ey:ey + eh, ex:ex + ew]
+                    label, conf = self.classify_eye(eye_roi)
+
+                    if label and conf > CONFIDENCE_THRESHOLD:
+                        is_closed = label == 'closed'
+                        color = COLOR_DANGER if is_closed else COLOR_SAFE
+                        text  = f"{name}: {label} ({conf:.2f})"
+                    else:
+                        # CNN unsure — fall back to per-eye EAR
+                        is_closed = (ear < self.ear_threshold) if ear is not None else False
+                        color = COLOR_DANGER if is_closed else COLOR_SAFE
+                        text  = f"{name}: EAR={ear:.3f}" if ear is not None else name
+
+                    if is_closed:
+                        eyes_closed_cnn += 1
+                    else:
+                        eyes_open_cnn += 1
+
+                    cv2.rectangle(display, (ex, ey), (ex + ew, ey + eh), color, 2)
+                    cv2.putText(display, text, (ex, ey - 5),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+
+        # ======== FALLBACK: Haar Cascade ========
+        if not face_detected:
+            haar_eyes = self.detect_eyes_haar(frame)
+            for ex, ey, ew, eh in haar_eyes[:2]:
+                ex, ey = max(0, ex), max(0, ey)
+                ew = min(w - ex, ew)
+                eh = min(h - ey, eh)
+
+                # [FIX 5] Validate before counting
+                if ew < 10 or eh < 10:
+                    continue
+                total_eyes += 1
+                face_detected = True
+
+                eye_roi = frame[ey:ey + eh, ex:ex + ew]
+                label, conf = self.classify_eye(eye_roi)
+
+                if label and conf > CONFIDENCE_THRESHOLD:
+                    is_closed = label == 'closed'
+                    color = COLOR_DANGER if is_closed else COLOR_SAFE
+                    text  = f"{label} ({conf:.2f})"
                 else:
-                    eyes_open += 1
-                    color = self.COLOR_SAFE
-
-                cv2.rectangle(display_frame, (ex, ey), (ex + ew, ey + eh), color, 2)
-                cv2.putText(display_frame, label + " " + str(round(conf, 2)),
-                            (ex, ey - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-            else:
-                # Heuristic fallback (aspect ratio)
-                aspect_ratio = ew / float(eh) if eh > 0 else 1
-                is_closed = aspect_ratio > 2.5 or aspect_ratio < 1.2
-                color = self.COLOR_DANGER if is_closed else self.COLOR_SAFE
-                label = "closed" if is_closed else "open"
+                    # Heuristic: very wide or very narrow box → likely closed/partial
+                    ar = ew / float(eh) if eh > 0 else 1.0
+                    is_closed = ar > 2.5 or ar < 1.2
+                    color = COLOR_DANGER if is_closed else COLOR_SAFE
+                    text  = ("closed" if is_closed else "open") + " (heuristic)"
 
                 if is_closed:
-                    eyes_closed += 1
+                    eyes_closed_cnn += 1
                 else:
-                    eyes_open += 1
+                    eyes_open_cnn += 1
 
-                cv2.rectangle(display_frame, (ex, ey), (ex + ew, ey + eh), color, 2)
-                cv2.putText(display_frame, label + " (heuristic)",
-                            (ex, ey - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+                cv2.rectangle(display, (ex, ey), (ex + ew, ey + eh), color, 2)
+                cv2.putText(display, text, (ex, ey - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
-        # ── Drowsiness logic ─────────────────────────────────────────
-        drowsy = False
-        if total_eyes > 0:
-            if eyes_closed >= 2:
-                drowsy = True
-            elif total_eyes == 1 and eyes_closed == 1:
-                drowsy = True
+        # ======== DROWSINESS DECISION ========
+        # [FIX 8] Weighted fusion score
+        score = self._drowsy_score(smoothed_ear, eyes_closed_cnn, eyes_open_cnn)
+        drowsy = score > 0.5 and total_eyes > 0
 
-        if drowsy and total_eyes > 0:
+        # [FIX 6] Separate no-face case: freeze counter (don't decrement)
+        if not face_detected:
+            # No face visible — hold current counter, neither increment nor drain
+            pass
+        elif drowsy:
             self.closed_frames += 1
         else:
+            # Eyes open — decay counter at 2x speed
             self.closed_frames = max(0, self.closed_frames - 2)
 
-        # ── Alarm threshold ──────────────────────────────────────────
-        if self.closed_frames >= self.config['closed_frames_threshold']:
-            self.start_alarm()
-            status_color = self.COLOR_DANGER
+        # ======== ALARM ========
+        progress = min(self.closed_frames / CLOSED_FRAMES_THRESHOLD, 1.0)
+
+        if self.closed_frames >= CLOSED_FRAMES_THRESHOLD:
+            self.alarm.start()
+            status_color = COLOR_DANGER
             status_text  = "DROWSINESS DETECTED! WAKE UP!"
-        elif self.closed_frames > self.config['closed_frames_threshold'] // 2:
-            status_color = self.COLOR_WARNING
+        elif self.closed_frames > CLOSED_FRAMES_THRESHOLD // 2:
+            self.alarm.stop()
+            status_color = COLOR_WARNING
             status_text  = "WARNING: Eyes Getting Heavy"
         else:
-            self.stop_alarm()
-            status_color = self.COLOR_SAFE
+            self.alarm.stop()
+            status_color = COLOR_SAFE
             status_text  = "ALERT: Eyes Open"
 
-        # ── No face detected message ─────────────────────────────────
-        if face_rect is None and not (MP_AVAILABLE and self.face_mesh):
-            cv2.putText(display_frame, "No face detected", (10, 90),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.COLOR_WARNING, 2)
-
-        # ── HUD ───────────────────────────────────────────────────────
-        cv2.rectangle(display_frame, (0, h - 60), (w, h), (0, 0, 0), -1)
-        cv2.putText(display_frame, status_text, (10, h - 20),
+        # ======== HUD ========
+        # Status bar
+        cv2.rectangle(display, (0, h - 60), (w, h), (0, 0, 0), -1)
+        cv2.putText(display, status_text, (10, h - 20),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, status_color, 2)
 
-        cv2.putText(display_frame, "FPS: " + str(round(avg_fps, 1)), (w - 120, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.COLOR_INFO, 2)
+        # FPS
+        cv2.putText(display, f"FPS: {avg_fps:.1f}", (w - 120, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_INFO, 2)
 
-        # Progress bar
-        bar_width    = 200
-        bar_x        = w - bar_width - 20
-        bar_y        = h - 45
-        progress     = min(self.closed_frames / self.config['closed_frames_threshold'], 1.0)
-        filled_width = int(bar_width * progress)
+        # Drowsiness progress bar
+        bar_w   = 200
+        bar_x   = w - bar_w - 20
+        bar_y   = h - 45
+        filled  = int(bar_w * progress)
+        bar_color = COLOR_WARNING if progress < 0.7 else COLOR_DANGER
+        cv2.rectangle(display, (bar_x, bar_y), (bar_x + bar_w, bar_y + 15), (50, 50, 50), -1)
+        cv2.rectangle(display, (bar_x, bar_y), (bar_x + filled, bar_y + 15), bar_color, -1)
+        cv2.putText(display, f"Drowsiness: {int(progress * 100)}%", (bar_x, bar_y - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_INFO, 1)
 
-        cv2.rectangle(display_frame, (bar_x, bar_y),
-                      (bar_x + bar_width, bar_y + 15), (50, 50, 50), -1)
-        bar_color = self.COLOR_WARNING if progress < 0.7 else self.COLOR_DANGER
-        cv2.rectangle(display_frame, (bar_x, bar_y),
-                      (bar_x + filled_width, bar_y + 15), bar_color, -1)
-        cv2.putText(display_frame, "Drowsiness: " + str(int(progress * 100)) + "%",
-                    (bar_x, bar_y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, self.COLOR_INFO, 1)
+        # Eye stats
+        cv2.putText(
+            display,
+            f"Eyes: {total_eyes} | Closed: {eyes_closed_cnn} | Open: {eyes_open_cnn} | Score: {score:.2f}",
+            (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_INFO, 1,
+        )
 
-        cv2.putText(display_frame,
-                    "Eyes: " + str(total_eyes) +
-                    " | Closed: " + str(eyes_closed) +
-                    " | Open: "   + str(eyes_open),
-                    (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, self.COLOR_INFO, 1)
+        # Mode indicator
+        mode_parts = []
+        if self.use_ear and self.face_mesh:
+            mode_parts.append("EAR")
+        if self.model:
+            mode_parts.append("CNN")
+        mode_parts.append("Haar")
+        cv2.putText(display, "Mode: " + "+".join(mode_parts), (10, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_INFO, 1)
 
-        mode = "CNN+Haar" if self.model else "Haar Only"
-        if MP_AVAILABLE and self.face_mesh:
-            mode += "+MediaPipe"
-        cv2.putText(display_frame, "Mode: " + mode, (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, self.COLOR_INFO, 1)
+        return display
 
-        return display_frame
-
-    # ------------------------------------------------------------------
-    # MAIN LOOP
-    # ------------------------------------------------------------------
-    def run(self):
-        """Main detection loop."""
-        cap = cv2.VideoCapture(self.config['camera_index'])
-
+    # ==================== MAIN LOOP ====================
+    def run(self, camera: int = CAMERA_INDEX):
+        cap = cv2.VideoCapture(camera)
         if not cap.isOpened():
-            print("[ERROR] Cannot open camera index " + str(self.config['camera_index']))
-            print("[FIX] Try: python detect.py --camera 1")
+            print(f"[ERROR] Cannot open camera {camera}")
+            print("[FIX]  Try: python detect.py --camera 1")
             return
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self.config['resolution'][0])
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config['resolution'][1])
-        cap.set(cv2.CAP_PROP_FPS,          self.config['fps'])
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH,  FRAME_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
 
-        print("")
+        print()
         print("=" * 60)
         print("DROWSINESS DETECTION SYSTEM")
         print("=" * 60)
-        print("Press 'Q' to quit | 'S' to screenshot | 'A' toggle alarm")
-        print("Camera: "        + str(self.config['camera_index']) +
-              " | Resolution: " + str(self.config['resolution']))
-        print("Alarm after: "   + str(self.config['closed_frames_threshold']) + " closed frames")
-        print("Pipeline: Face Detection -> Eye Detection -> CNN Classification")
+        print("Features: MediaPipe EAR + CNN (weighted fusion) + Haar Fallback")
+        print(f"EAR Threshold : {self.ear_threshold:.2f}  (lower = more sensitive)")
+        print(f"EAR/CNN Fusion: {int(EAR_WEIGHT*100)}% EAR / {int((1-EAR_WEIGHT)*100)}% CNN")
+        print(f"Alarm after   : {CLOSED_FRAMES_THRESHOLD} consecutive drowsy frames")
+        print()
+        print("Controls:")
+        print("  Q / ESC   Quit")
+        print("  S         Save screenshot")
+        print("  A         Toggle alarm mute")
+        print("  + / =     Increase EAR threshold (+0.01)")
+        print("  -         Decrease EAR threshold (-0.01)")
         print("=" * 60)
-        print("")
+        print()
+
+        alarm_muted = False
 
         try:
             while True:
                 ret, frame = cap.read()
                 if not ret:
-                    print("[ERROR] Failed to capture frame")
+                    print("[ERROR] Frame capture failed — camera disconnected?")
                     break
 
-                frame         = cv2.flip(frame, 1)
-                display_frame = self.process_frame(frame)
-
-                cv2.imshow('Drowsiness Detection', display_frame)
+                frame   = cv2.flip(frame, 1)
+                display = self.process_frame(frame)
+                cv2.imshow('Drowsiness Detection', display)
 
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord('q'):
-                    break
-                elif key == ord('s'):
-                    screenshot_path = "screenshot_" + time.strftime('%Y%m%d_%H%M%S') + ".png"
-                    cv2.imwrite(screenshot_path, display_frame)
-                    print("[INFO] Screenshot saved: " + screenshot_path)
-                elif key == ord('a'):
-                    if self.alarm_active:
-                        self.stop_alarm()
-                    else:
-                        self.alarm_active = True
-                    print("[INFO] Alarm " + ('enabled' if self.alarm_active else 'disabled'))
 
+                if key in (ord('q'), 27):   # Q or ESC
+                    break
+
+                elif key == ord('s'):
+                    path = f"screenshot_{time.strftime('%Y%m%d_%H%M%S')}.png"
+                    cv2.imwrite(path, display)
+                    print(f"[INFO] Screenshot saved: {path}")
+
+                elif key == ord('a'):
+                    alarm_muted = not alarm_muted
+                    if alarm_muted:
+                        self.alarm.stop()
+                    print(f"[INFO] Alarm {'MUTED' if alarm_muted else 'UNMUTED'}")
+
+                elif key in (ord('+'), ord('=')):
+                    self.ear_threshold = min(0.5, self.ear_threshold + 0.01)
+                    print(f"[INFO] EAR threshold → {self.ear_threshold:.3f}")
+
+                elif key == ord('-'):
+                    self.ear_threshold = max(0.1, self.ear_threshold - 0.01)
+                    print(f"[INFO] EAR threshold → {self.ear_threshold:.3f}")
+
+        except KeyboardInterrupt:
+            print("\n[INFO] Interrupted by user")
         except Exception as e:
-            print("[ERROR] Runtime error: " + str(e))
             import traceback
+            print(f"[ERROR] Runtime error: {e}")
             traceback.print_exc()
         finally:
             cap.release()
@@ -518,34 +638,32 @@ class DrowsinessDetector:
             if self.face_mesh:
                 try:
                     self.face_mesh.close()
-                except:
+                except Exception:
                     pass
-            self.stop_alarm()
-            print("")
+            self.alarm.stop()
+            print()
             print("[INFO] Detection stopped. Stay safe!")
 
 
+# ==================== ENTRY POINT ====================
 def main():
-    parser = argparse.ArgumentParser(description='Real-Time Drowsiness Detection')
-    parser.add_argument('--model',  type=str, default='models/eye_cnn_best.pth', help='Model path')
-    parser.add_argument('--alarm',  type=str, default='alarm.wav',               help='Alarm sound path')
-    parser.add_argument('--frames', type=int, default=30,                         help='Closed frames before alarm')
-    parser.add_argument('--camera', type=int, default=0,                          help='Camera index')
-    parser.add_argument('--no-cnn', action='store_true',                          help='Disable CNN')
-
+    parser = argparse.ArgumentParser(
+        description='Real-Time Drowsiness Detection (MediaPipe EAR + CNN)'
+    )
+    parser.add_argument('--model',   type=str,   default=MODEL_PATH,          help='CNN model path')
+    parser.add_argument('--camera',  type=int,   default=CAMERA_INDEX,        help='Camera index')
+    parser.add_argument('--no-cnn',  action='store_true',                     help='Disable CNN (EAR only)')
+    parser.add_argument('--no-ear',  action='store_true',                     help='Disable EAR (CNN only)')
+    parser.add_argument('--ear',     type=float, default=DEFAULT_EAR_THRESHOLD, help='EAR threshold (default 0.25)')
     args = parser.parse_args()
 
-    # Start from DEFAULT_CONFIG so all keys are always present,
-    # then override with CLI arguments.
-    config = {**DEFAULT_CONFIG}
-    config['model_path']              = args.model
-    config['alarm_path']              = args.alarm
-    config['closed_frames_threshold'] = args.frames
-    config['camera_index']            = args.camera
-    config['use_cnn']                 = not args.no_cnn
-
-    detector = DrowsinessDetector(config)
-    detector.run()
+    detector = DrowsinessDetector(
+        model_path=args.model,
+        use_cnn=not args.no_cnn,
+        use_ear=not args.no_ear,
+        ear_threshold=args.ear,
+    )
+    detector.run(camera=args.camera)
 
 
 if __name__ == "__main__":
